@@ -1,0 +1,15 @@
+# 运行时日志
+auto-approve.log
+*.log
+
+# 备份文件
+*.bak-autoapprove
+*.bak
+
+# 临时调试脚本
+_check-anchor.cjs
+
+# 系统
+Thumbs.db
+desktop.ini
+.DS_Store
