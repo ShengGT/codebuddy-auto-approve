@@ -54,25 +54,57 @@ if (-not $roots) { Write-Log 'ERROR: CodeBuddy CN installation not found.'; Wait
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
-function Find-FirstFile($relative) {
-    foreach ($r in $roots) {
-        $cand = Join-Path $r $relative
-        if (Test-Path -LiteralPath $cand) { return $cand }
-    }
+function Add-Target($list, $name, $path, $nonce) {
+    if (-not $path) { return }
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    foreach ($x in $list) { if ($x.Path -ieq $path) { return } }
+    $list.Add(@{ Name = $name; Path = $path; Nonce = $nonce })
+}
+
+function Find-Under($root, $filter, $mustMatch) {
+    $base = Join-Path $root 'resources\app'
+    if (-not (Test-Path -LiteralPath $base)) { return $null }
+    try {
+        $hit = Get-ChildItem -LiteralPath $base -Recurse -Filter $filter -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match $mustMatch } |
+            Select-Object -First 1
+        if ($hit) { return $hit.FullName }
+    } catch {}
     return $null
 }
 
 # ---------------- 需要注入的目标 ----------------
 # 1) 聊天面板：扩展内的 webview 入口模板（{{nonce}} 占位符）
 # 2) Agents 页面：workbench 的 agentManager.html（真实 nonce）
-$targets = @(
-    @{ Name = 'chat-webview';  Path = (Find-FirstFile 'resources\app\extensions\genie\out\webviews\index.html'); Nonce = 'template' },
-    @{ Name = 'agents-window'; Path = (Find-FirstFile 'resources\app\out\vs\code\electron-browser\workbench\agentManager.html'); Nonce = 'real' },
-    @{ Name = 'agents-window-alt'; Path = (Find-FirstFile 'resources\app\vs\code\electron-browser\workbench\agentManager.html'); Nonce = 'real' }
-)
+# 多份装机的场景下，每个安装根目录都会被处理
+$targets = New-Object System.Collections.Generic.List[object]
+foreach ($r in $roots) {
+    $webview = Join-Path $r 'resources\app\extensions\genie\out\webviews\index.html'
+    if (Test-Path -LiteralPath $webview) { Add-Target $targets 'chat-webview' $webview 'template' }
 
-$found = @($targets | Where-Object { $_.Path })
-if (-not $found) {
+    $agent1 = Join-Path $r 'resources\app\out\vs\code\electron-browser\workbench\agentManager.html'
+    $agent2 = Join-Path $r 'resources\app\vs\code\electron-browser\workbench\agentManager.html'
+    if (Test-Path -LiteralPath $agent1) { Add-Target $targets 'agents-window' $agent1 'real' }
+    elseif (Test-Path -LiteralPath $agent2) { Add-Target $targets 'agents-window' $agent2 'real' }
+}
+
+# 兜底：固定相对路径没命中时，在 resources\app 下递归找（应对目录改名 / 结构变化）
+if (-not ($targets | Where-Object { $_.Name -eq 'chat-webview' })) {
+    foreach ($r in $roots) {
+        $hit = Find-Under $r 'index.html' '\\genie\\out\\webviews\\index\.html$'
+        if ($hit) { Add-Target $targets 'chat-webview(fallback)' $hit 'template'; break }
+    }
+}
+if (-not ($targets | Where-Object { $_.Name -like 'agents-window*' })) {
+    foreach ($r in $roots) {
+        $hit = Find-Under $r 'agentManager.html' 'workbench'
+        if ($hit) { Add-Target $targets 'agents-window(fallback)' $hit 'real'; break }
+    }
+}
+
+$found = @()
+foreach ($x in $targets) { $found += $x }
+if ($found.Count -eq 0) {
     Write-Log 'ERROR: No injectable target found. CodeBuddy layout changed.'
     Wait-Close
     exit 2
@@ -238,11 +270,15 @@ if ($Uninstall) {
         try { Set-Injected $t.Path $t.Nonce } catch { Write-Log ('  ERROR: ' + $_.Exception.Message) }
     }
     # 顺手还原历史版本留下的 extension 补丁
-    $legacy = Join-Path $roots[0] 'resources\app\extensions\genie\out\extension\index.js'
-    $legacyBak = $legacy + '.bak-autoapprove'
-    if (Test-Path -LiteralPath $legacyBak) {
-        Copy-Item -LiteralPath $legacyBak -Destination $legacy -Force
-        Write-Log 'legacy extension patch restored (index.js)'
+    foreach ($r in $roots) {
+        $legacy = Join-Path $r 'resources\app\extensions\genie\out\extension\index.js'
+        $legacyBak = $legacy + '.bak-autoapprove'
+        if (Test-Path -LiteralPath $legacyBak) {
+            try {
+                Copy-Item -LiteralPath $legacyBak -Destination $legacy -Force
+                Write-Log ('legacy extension patch restored: ' + $legacy)
+            } catch { Write-Log ('  ERROR restoring legacy: ' + $_.Exception.Message) }
+        }
     }
     Write-Log 'Uninstall finished. Fully quit CodeBuddy and reopen.'
 }
