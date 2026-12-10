@@ -4,10 +4,11 @@ auto-approve.log
 
 # 备份文件
 *.bak-autoapprove
+*.cbaa-orig
 *.bak
 
-# 临时调试脚本
-_check-anchor.cjs
+# Python 缓存
+__pycache__/
 
 # 系统
 Thumbs.db
