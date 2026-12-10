@@ -42,10 +42,24 @@ showApproval = (requiresApproval || !autoRun) && pending
 
 脚本每 300ms 扫一次 DOM，命中同时满足以下条件的元素才点击，避免误点其他按钮：
 
-1. 文本严格等于 `运行` / `Run` / `Run Command`；
-2. 向上 6 层祖先里存在 `确认执行命令` / `Run Command?` / `包含危险命令` / `Contains dangerous command` / `等待用户确认`。
+1. 文本严格等于 `运行` / `Run` / `Run Command`（正则 `^(运行|Run|Run Command)$`，先 trim）；
+2. 自身或向上 5 层祖先里出现 `确认执行命令` / `Run Command?` / `包含危险命令` / `Contains dangerous command` / `等待用户确认`（循环从元素自身起算，最多 6 层）。
 
-另外处理折叠态的审批条（先展开再点），右下角挂一个红色 `AUTO-APPROVE` 徽标提示当前处于自动放行状态。
+另外处理折叠态的审批条（`.execute-command-compact__action` / `__header`，先展开再点），右下角挂一个红色「完全访问模式」徽标表示当前处于自动放行状态。
+
+### 这些文案和类名从哪来
+
+全部取自本机打包代码，不是猜的：
+
+| 用到的字符串 | 出处 |
+|---|---|
+| `.tool-menu` / `.menu-item`，菜单标题 `Run Command?`，选项 `Run` / `Skip` / `Reject` | `main.*.chunk.js` 里审批菜单的渲染分支 |
+| `execute-command-compact__action` / `__header` | 同一文件里折叠态命令卡片的标题与操作区 |
+| `getRequiresApproval(tool) = !!tool.metaData?.securityCheck \|\| !!tool.args?.requires_approval` | 前端唯一的审批判定函数 |
+| 「确认执行命令？/ 运行 / 跳过 / 拒绝」 | 命令卡片的中文文案表 |
+| CSP nonce：模板页 `{{nonce}}`，workbench 页 `nonce-<hex>` | 两个目标 HTML 的 `<meta http-equiv="Content-Security-Policy">` |
+
+需要说明的是：**以上只能证明「注入点、选择器、文案」是对的，不能证明「点击后一定被系统接受」**。后者要跑一次真实命令才算验证，这是本仓库目前唯一没闭环的一环。
 
 ---
 
@@ -88,7 +102,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1 -DryRu
 
 1. 装完重启 IDE；
 2. 让 CodeBuddy 执行一条命令，比如「删除某个临时文件」；
-3. 预期：不再弹「确认执行命令？」，命令直接跑，聊天面板右下角出现红色 `AUTO-APPROVE` 徽标。
+3. 预期：不再弹「确认执行命令？」，命令直接跑，聊天面板右下角出现红色「完全访问模式」徽标。
 
 没生效时先看安装目录下的 `auto-approve.log`，里面记录了每个目标的定位与注入结果。
 
