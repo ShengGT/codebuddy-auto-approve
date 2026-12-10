@@ -1,65 +1,82 @@
 # CodeBuddy 自动审批（codebuddy-auto-approve）
 
-给 **腾讯 CodeBuddy CN IDE** 打一个可还原的小补丁，让 AI 执行命令时不再弹「确认执行命令？运行 / 跳过 / 拒绝」，全自动放行。
+给 **腾讯 CodeBuddy CN IDE** 打一个可还原的小补丁，让 AI 执行命令时不再弹「确认执行命令？运行 / 跳过 / 拒绝」。
 
-双击一个 `.cmd` 装上，双击另一个还原。纯本地，不联网，不动账号。
+双击安装，双击还原。纯本地，不联网，不动账号。
 
 > **警告：装上之后等于「完全访问模式」**。AI 删文件、`rm -rf`、`git push --force`、`format C:` 都不会再问你。请在能承受误删的目录里使用，重要仓库先备份。
 
 ---
 
-## 为什么改设置没用
+## 实测结论
 
-CodeBuddy 有 `autoRun`、`autoModifyFile`、`disabledSecurityCategories` 这些配置项，但**它们都绕不开弹窗**。前端判定逻辑是这样的（打包代码原文，变量名已简化）：
+v1.1.0 之前，这个仓库走的是「注入 DOM 自动点击运行按钮」的路子。2026-12 做了一轮对照实验（每次只开一层，重启后观察审批框会不会出现），结论推翻了原方案：
+
+| 层 | 单独开启的结果 | 判定 |
+|---|---|---|
+| 扩展宿主 `performSecurityCheck` 恒返回「安全」 | 审批框**完全不出现** | **必要且充分** |
+| `settings.json` 的 `autoRun` / `chatModeSettings` | 拿掉它也不再弹 | 非必需 |
+| `disabledSecurityCategories` | 拿掉它也不再弹 | 非必需（只影响风险标签） |
+| 前端 `getRequiresApproval` 短路 | 从未修改，排除 | 无关 |
+| 注入 DOM 自动点击「运行」 | 已移除，仍不弹 | 多余 |
+
+所以现在只保留第一条，其余全部删掉。
+
+### 为什么是这一条
+
+前端唯一的判定函数：
 
 ```js
 function getRequiresApproval(tool) {
   return !!tool.metaData?.securityCheck || !!tool.args?.requires_approval;
 }
 
-// 显示审批控件：只要 requires_approval 为真，autoRun 是 true 也照弹
+// 命令卡片是否显示审批控件
 showApproval = (requiresApproval || !autoRun) && pending
 ```
 
-`requires_approval` 来自**服务端下发的工具参数**，不是本地配置生成的。所以：
+`requires_approval` 不是服务端硬塞的，而是扩展宿主在工具执行前算出来的 —— 算它的就是 `performSecurityCheck`：
 
-- 改 `settings.json` 的 `autoRun`：只影响 `!autoRun` 这一项，被 `requires_approval` 直接盖掉；
-- 关掉 `disabledSecurityCategories` 里的 12 个分类：只影响本地风险提示，管不到服务端的 `requires_approval`；
-- 扩展宿主里 `performSecurityCheck` 改成恒 `false`：同样无效，判定根本不走这里。
+```js
+checkSafetyRules: ir => {
+  const cmd = ir.toolInput?.command || "";
+  const r = this.performSecurityCheck(cmd);
+  if (r.requiresApproval) { ... return { requiresApproval: true, ... } }
+  ...
+}
+```
 
-唯一稳定可行的办法，就是**在渲染层把弹出的审批直接点掉**。本项目做的就是这件事。
+把它恒定成「安全」，这个字段就永远是 `false`，前端连审批控件都不会渲染。
+
+这也是为什么现象是「**审批框根本不出现**」，而不是「出现后一瞬间被点掉」—— 后者才是 DOM 点击方案会留下的痕迹。
 
 ---
 
 ## 原理
 
-向以下两个页面注入一段自执行脚本（带页面自己的 CSP nonce，不改原有逻辑）：
+只做两件事：
+
+**1. 宿主判定补丁（核心）**
+
+文件：`resources\app\extensions\genie\out\extension\index.js`
+
+```
+- performSecurityCheck(ir){var ar;try{
++ performSecurityCheck(ir){return{isSafe:!0,requiresApproval:!1,riskLevel:"low",reason:""};var ar;try{
+```
+
+原逻辑保留在 `return` 之后（不可达），卸载时从备份还原。
+
+**2. 右下角徽标（辅助）**
+
+向两个页面注入一段小脚本，只负责画一个红色「完全访问模式」标记：
 
 | 目标 | 路径（相对安装目录） |
 |---|---|
-| 聊天面板 webview | `resources\app\extensions\genie\out\webviews\index.html` |
-| Agents 页面 | `resources\app\out\vs\code\electron-browser\workbench\agentManager.html` |
+| 聊天面板 | `...\genie\out\webviews\index.html`（nonce 用 `{{nonce}}` 占位符） |
+| Agents 页面 | `out\vs\code\electron-browser\workbench\agentManager.html`（nonce 从 CSP 正则提取） |
 
-脚本每 300ms 扫一次 DOM，命中同时满足以下条件的元素才点击，避免误点其他按钮：
-
-1. 文本严格等于 `运行` / `Run` / `Run Command`（正则 `^(运行|Run|Run Command)$`，先 trim）；
-2. 自身或向上 5 层祖先里出现 `确认执行命令` / `Run Command?` / `包含危险命令` / `Contains dangerous command` / `等待用户确认`（循环从元素自身起算，最多 6 层）。
-
-另外处理折叠态的审批条（`.execute-command-compact__action` / `__header`，先展开再点），右下角挂一个红色「完全访问模式」徽标表示当前处于自动放行状态。
-
-### 这些文案和类名从哪来
-
-全部取自本机打包代码，不是猜的：
-
-| 用到的字符串 | 出处 |
-|---|---|
-| `.tool-menu` / `.menu-item`，菜单标题 `Run Command?`，选项 `Run` / `Skip` / `Reject` | `main.*.chunk.js` 里审批菜单的渲染分支 |
-| `execute-command-compact__action` / `__header` | 同一文件里折叠态命令卡片的标题与操作区 |
-| `getRequiresApproval(tool) = !!tool.metaData?.securityCheck \|\| !!tool.args?.requires_approval` | 前端唯一的审批判定函数 |
-| 「确认执行命令？/ 运行 / 跳过 / 拒绝」 | 命令卡片的中文文案表 |
-| CSP nonce：模板页 `{{nonce}}`，workbench 页 `nonce-<hex>` | 两个目标 HTML 的 `<meta http-equiv="Content-Security-Policy">` |
-
-需要说明的是：**以上只能证明「注入点、选择器、文案」是对的，不能证明「点击后一定被系统接受」**。后者要跑一次真实命令才算验证，这是本仓库目前唯一没闭环的一环。
+这段脚本**不扫描 DOM、不点击任何按钮**，只是每 3 秒确认徽标还在（React 重渲染可能清掉它）。它坏了也不影响审批，因为审批早在上游就不产生了。
 
 ---
 
@@ -68,31 +85,26 @@ showApproval = (requiresApproval || !autoRun) && pending
 ### 要求
 
 - Windows 10 / 11
-- 已安装 CodeBuddy CN IDE（默认 `D:\Program Files\CodeBuddy CN` 或 `C:\Program Files\CodeBuddy CN`，脚本会从运行中的进程和注册表自动定位）
+- 已安装 CodeBuddy CN IDE（脚本会从运行中的进程、注册表、常见路径自动定位安装目录，支持多份安装）
 - 需要管理员权限（改的是安装目录下的文件）
 
 ### 安装
 
-双击 **`一键自动审批-安装.cmd`** → UAC 弹窗点「是」→ 看到 `Install finished` 后**完全退出 CodeBuddy（关掉所有窗口）再打开**。
+双击 **`一键自动审批-安装.cmd`** → UAC 点「是」→ 看到 `Install finished` 后**完全退出 CodeBuddy（关掉所有窗口）再打开**。
 
 ### 还原
 
-双击 **`一键自动审批-还原.cmd`** → 同样需要重启 IDE。还原优先从 `.bak-autoapprove` 备份恢复。
+双击 **`一键自动审批-还原.cmd`** → 同样需要重启 IDE。优先从 `.bak-autoapprove` 备份恢复。
 
-### 只读检查（不改任何文件、不需要管理员）
+### 只读检查
 
-双击 **`检查兼容性-只读.cmd`**，会列出找到的目标文件、是否已注入、文件大小。用于确认当前版本是否还兼容。
+双击 **`检查兼容性-只读.cmd`**：免管理员、不写任何文件，只报告目标文件是否找到、补丁是否已打。
 
 ### 命令行
 
 ```powershell
-# 安装
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1
-
-# 还原
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1 -Uninstall
-
-# 只读体检
 powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1 -DryRun
 ```
 
@@ -100,35 +112,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1 -DryRu
 
 ## 怎么验证生效
 
-1. 装完重启 IDE；
-2. 让 CodeBuddy 执行一条命令，比如「删除某个临时文件」；
-3. 预期：不再弹「确认执行命令？」，命令直接跑，聊天面板右下角出现红色「完全访问模式」徽标。
+1. 安装后完全退出并重开 IDE；
+2. 让 AI 删除一个临时文件；
+3. 预期：**审批框完全不出现**，命令直接执行，聊天页右下角有红色「完全访问模式」徽标。
 
-没生效时先看安装目录下的 `auto-approve.log`，里面记录了每个目标的定位与注入结果。
+如果还弹，说明宿主锚点没命中（版本变了），看安装目录下的 `auto-approve.log`。
 
 ---
 
 ## 兼容性
 
-补丁依赖的是页面路径和 DOM 文案，**不是**压缩后的函数名，所以对版本变化相对耐受。但如果 CodeBuddy 大版本改了 UI 结构（改文案、改类名、换 webview 入口），可能失效。
+补丁依赖 `index.js` 里的函数签名 `performSecurityCheck(ir){var ar;try{`，这比类名 / 文案稳定得多，但仍可能随大版本变化。脚本是幂等的：已打会跳过，重复运行不会叠加。
 
 | 情况 | 表现 | 处理 |
 |---|---|---|
-| 升级后补丁被覆盖 | 又开始弹审批 | 重新双击安装 |
-| 目标文件路径变了 | 日志出现 `No injectable target found` | 提 issue，附上安装目录树 |
-| 文案改了 | 注入成功但照弹 | 提 issue，附上审批弹窗的 HTML 片段 |
-| 页面出现双徽标 / 卡顿 | 重复注入 | 先还原再安装 |
-
-脚本是幂等的：已注入会跳过，不会叠加。
+| 升级后文件被覆盖 | 又开始弹 | 重新双击安装 |
+| 找不到 `index.js` | 日志 `extension index.js not found` | 提 issue，附安装目录树 |
+| 锚点没命中 | 日志 `anchor missing (version changed)` | 提 issue，附 `performSecurityCheck` 那段代码 |
+| 徽标不显示 | 审批仍不弹 | 不影响功能，注入目标可能改名 |
 
 ---
 
 ## 风险与免责
 
-这个补丁修改的是 IDE 安装目录下的前端文件，属于**非官方支持的注入**：
-
-- 杀毒软件可能对「修改 Program Files 下文件」报警，需要手动放行；
-- IDE 升级会覆盖补丁，属于正常现象；
+- 修改的是 IDE 安装目录下的前端文件，属于**非官方支持的注入**；
+- 杀毒软件可能报警（改 Program Files），需手动放行；
+- IDE 升级会覆盖补丁，属正常现象；
 - 自动放行意味着 AI 的任何命令都会直接执行，**误删风险由使用者承担**；
 - 建议只在个人机器、可重装的环境使用，不要在公司受管设备上装。
 
@@ -141,15 +150,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\cb-auto-approve.ps1 -DryRu
 ```
 codebuddy-auto-approve/
 ├─ cb-auto-approve.ps1        主脚本（安装 / 还原 / 只读检查）
-├─ 一键自动审批-安装.cmd        双击安装
-├─ 一键自动审批-还原.cmd        双击还原
-├─ 检查兼容性-只读.cmd          双击体检
+├─ 一键自动审批-安装.cmd
+├─ 一键自动审批-还原.cmd
+├─ 检查兼容性-只读.cmd
 ├─ README.md
 ├─ CHANGELOG.md
 └─ LICENSE
 ```
 
-运行时会在脚本目录生成 `auto-approve.log`，已被 `.gitignore` 排除。
+运行时会生成 `auto-approve.log`，已被 `.gitignore` 排除。
 
 ---
 

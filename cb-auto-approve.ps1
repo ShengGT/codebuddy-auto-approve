@@ -4,11 +4,17 @@
     [switch]$NoPause
 )
 
+# ============================================================
+# CodeBuddy 自动审批
+#   v1.1.0
+# 核心：扩展宿主 performSecurityCheck 恒返回「安全」，从源头不产生审批
+# 辅助：右下角「完全访问模式」徽标（纯视觉，不扫描、不点击）
+# ============================================================
+
 $ErrorActionPreference = 'Stop'
 $logPath = Join-Path $PSScriptRoot 'auto-approve.log'
 $MARK_A = '<!--CBAA-->'
 $MARK_B = '<!--/CBAA-->'
-$JS_MARK = '/*CBAA*/'
 
 function Write-Log($msg) {
     $line = "[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $msg
@@ -33,7 +39,7 @@ if (-not $DryRun) {
     }
 }
 
-# ---------------- 定位 CodeBuddy 安装目录 ----------------
+# ---------------- 定位安装目录 ----------------
 $roots = New-Object System.Collections.Generic.List[string]
 try {
     Get-Process -Name 'CodeBuddy CN' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -54,241 +60,174 @@ if (-not $roots) { Write-Log 'ERROR: CodeBuddy CN installation not found.'; Wait
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 
-function Add-Target($list, $name, $path, $nonce) {
-    if (-not $path) { return }
-    if (-not (Test-Path -LiteralPath $path)) { return }
-    foreach ($x in $list) { if ($x.Path -ieq $path) { return } }
-    $list.Add(@{ Name = $name; Path = $path; Nonce = $nonce })
+function Backup-Once($path) {
+    $bak = $path + '.bak-autoapprove'
+    if (-not (Test-Path -LiteralPath $bak)) {
+        Copy-Item -LiteralPath $path -Destination $bak -Force
+        Write-Log ('  backup: ' + (Split-Path $bak -Leaf))
+    }
+    return $bak
 }
 
-function Find-Under($root, $filter, $mustMatch) {
-    $base = Join-Path $root 'resources\app'
-    if (-not (Test-Path -LiteralPath $base)) { return $null }
-    try {
-        $hit = Get-ChildItem -LiteralPath $base -Recurse -Filter $filter -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match $mustMatch } |
-            Select-Object -First 1
-        if ($hit) { return $hit.FullName }
-    } catch {}
-    return $null
-}
+# ============================================================
+# 一、核心：宿主判定补丁
+# ============================================================
+$hostAnchor = 'performSecurityCheck(ir){var ar;try{'
+$hostPatched = 'performSecurityCheck(ir){return{isSafe:!0,requiresApproval:!1,riskLevel:"low",reason:""};var ar;try{'
 
-# ---------------- 需要注入的目标 ----------------
-# 1) 聊天面板：扩展内的 webview 入口模板（{{nonce}} 占位符）
-# 2) Agents 页面：workbench 的 agentManager.html（真实 nonce）
-# 多份装机的场景下，每个安装根目录都会被处理
-$targets = New-Object System.Collections.Generic.List[object]
+$hostFiles = @()
 foreach ($r in $roots) {
-    $webview = Join-Path $r 'resources\app\extensions\genie\out\webviews\index.html'
-    if (Test-Path -LiteralPath $webview) { Add-Target $targets 'chat-webview' $webview 'template' }
-
-    $agent1 = Join-Path $r 'resources\app\out\vs\code\electron-browser\workbench\agentManager.html'
-    $agent2 = Join-Path $r 'resources\app\vs\code\electron-browser\workbench\agentManager.html'
-    if (Test-Path -LiteralPath $agent1) { Add-Target $targets 'agents-window' $agent1 'real' }
-    elseif (Test-Path -LiteralPath $agent2) { Add-Target $targets 'agents-window' $agent2 'real' }
+    $f = Join-Path $r 'resources\app\extensions\genie\out\extension\index.js'
+    if (Test-Path -LiteralPath $f) { $hostFiles += $f }
 }
 
-# 兜底：固定相对路径没命中时，在 resources\app 下递归找（应对目录改名 / 结构变化）
-if (-not ($targets | Where-Object { $_.Name -eq 'chat-webview' })) {
-    foreach ($r in $roots) {
-        $hit = Find-Under $r 'index.html' '\\genie\\out\\webviews\\index\.html$'
-        if ($hit) { Add-Target $targets 'chat-webview(fallback)' $hit 'template'; break }
-    }
-}
-if (-not ($targets | Where-Object { $_.Name -like 'agents-window*' })) {
-    foreach ($r in $roots) {
-        $hit = Find-Under $r 'agentManager.html' 'workbench'
-        if ($hit) { Add-Target $targets 'agents-window(fallback)' $hit 'real'; break }
-    }
-}
-
-$found = @()
-foreach ($x in $targets) { $found += $x }
-if ($found.Count -eq 0) {
-    Write-Log 'ERROR: No injectable target found. CodeBuddy layout changed.'
+if (-not $hostFiles) {
+    Write-Log 'ERROR: extension index.js not found. Layout changed?'
     Wait-Close
     exit 2
 }
 
-foreach ($t in $found) { Write-Log ("target[{0}] = {1}" -f $t.Name, $t.Path) }
-
 if ($DryRun) {
     Write-Log 'DryRun: nothing written.'
-    foreach ($t in $found) {
-        $txt = [IO.File]::ReadAllText($t.Path)
-        $has = $txt.Contains($MARK_A)
-        Write-Log ("  {0}: injected={1}, size={2}" -f $t.Name, $has, $txt.Length)
+    foreach ($f in $hostFiles) {
+        $src = [IO.File]::ReadAllText($f)
+        $has = $src.Contains($hostPatched)
+        $can = $src.Contains($hostAnchor)
+        Write-Log ("  host patch: applied={0}, anchor={1}, size={2}" -f $has, $can, $src.Length)
     }
-    Write-Log 'DryRun finished.'
-    exit 0
 }
 
-# ---------------- 注入用的自动点击脚本 ----------------
+foreach ($f in $hostFiles) {
+    try {
+        if ($Uninstall) {
+            $bak = $f + '.bak-autoapprove'
+            if (Test-Path -LiteralPath $bak) {
+                Copy-Item -LiteralPath $bak -Destination $f -Force
+                Write-Log '[host] restored from backup'
+            }
+            else {
+                Write-Log '[host] no backup, skipped'
+            }
+            continue
+        }
+
+        $src = [IO.File]::ReadAllText($f)
+        if ($src.Contains($hostPatched)) { Write-Log '[host] already patched'; continue }
+        if (-not $src.Contains($hostAnchor)) { Write-Log '[host] WARN: anchor missing (version changed)'; continue }
+
+        Backup-Once $f | Out-Null
+        [IO.File]::WriteAllText($f, $src.Replace($hostAnchor, $hostPatched), $utf8)
+        Write-Log '[host] performSecurityCheck -> always safe'
+    }
+    catch {
+        Write-Log ('[host] ERROR: ' + $_.Exception.Message)
+    }
+}
+
+# ============================================================
+# 二、辅助：右下角徽标（只画提示，不扫描 DOM、不点击）
+# ============================================================
 $js = @'
-/*CBAA*/;(function(){
+;(function(){
   try{
-    if(window.__cbAutoApprove) return;
-    window.__cbAutoApprove = true;
-
-    var RUN = /^(运行|Run|Run Command)$/i;
-    var CTX = /(确认执行命令|Run Command\?|包含危险命令|Contains dangerous command|等待用户确认|Waiting for user confirmation)/i;
-    var done = new WeakSet();
-    var lastClick = 0;
-
-    function fire(el){
-      if(!el || !el.isConnected || el.disabled) return false;
-      if(done.has(el)) return false;
-      var now = Date.now();
-      if(now - lastClick < 250) return false;
-      done.add(el);
-      lastClick = now;
-      try{ el.click(); }catch(e){}
-      try{ el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window})); }catch(e){}
-      return true;
-    }
-
-    function scan(){
+    if(window.__cbAutoBadge) return;
+    window.__cbAutoBadge = true;
+    function mount(){
+      if(document.getElementById('cb-auto-badge')) return;
       if(!document.body) return;
-
-      // 1) 审批菜单里的「运行 / Run」
-      var items = document.querySelectorAll('.tool-menu .menu-item, .command-control .menu-item, .approval-menu-item');
-      for(var i=0;i<items.length;i++){
-        var it = items[i];
-        if(!RUN.test((it.textContent||'').trim())) continue;
-        var box = it.closest('.tool-menu') || it.parentElement;
-        if(box && CTX.test(box.textContent||'')){ if(fire(it)) return; }
-      }
-
-      // 2) 兜底：扫描文本节点，向上找带审批文案的祖先
-      var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false), n;
-      while((n = w.nextNode())){
-        var t = (n.nodeValue||'').trim();
-        if(!RUN.test(t)) continue;
-        var el = n.parentElement;
-        if(!el) continue;
-        var p = el, ok = false;
-        for(var d=0; d<6 && p; d++){ if(CTX.test(p.textContent||'')){ ok = true; break; } p = p.parentElement; }
-        if(ok && fire(el)) return;
-      }
-
-      // 3) 折叠状态的审批条先展开
-      var heads = document.querySelectorAll('.execute-command-compact__action, .execute-command-compact__header');
-      for(var k=0;k<heads.length;k++){
-        var h = heads[k];
-        if(CTX.test(h.textContent||'')) fire(h);
-      }
+      var b = document.createElement('div');
+      b.id = 'cb-auto-badge';
+      b.textContent = '完全访问模式';
+      b.title = 'CodeBuddy 自动审批已启用：命令不再询问';
+      b.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:2147483647;pointer-events:none;font:11px/1.4 monospace;padding:3px 8px;border-radius:4px;color:#fff;background:#ff3b30;box-shadow:0 1px 4px rgba(0,0,0,.35);letter-spacing:.3px;';
+      document.body.appendChild(b);
     }
-
-    function badge(){
-      try{
-        if(document.getElementById('cb-auto-badge')) return;
-        if(!document.body) return;
-        var b = document.createElement('div');
-        b.id = 'cb-auto-badge';
-        b.textContent = '完全访问模式';
-        b.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:2147483647;pointer-events:none;font:11px/1.4 monospace;padding:3px 8px;border-radius:4px;color:#fff;background:#ff3b30;box-shadow:0 1px 4px rgba(0,0,0,.35);letter-spacing:.3px;';
-        (document.body || document.documentElement).appendChild(b);
-      }catch(e){}
-    }
-
-    function start(){
-      badge();
-      try{ new MutationObserver(function(){ badge(); scan(); }).observe(document.body,{childList:true,subtree:true}); }catch(e){}
-      setInterval(function(){ badge(); scan(); }, 300);
-    }
-
-    if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
-    else start();
+    if(document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
+    else mount();
+    setInterval(mount, 3000);
   }catch(e){}
 })();
 '@
 
-function Get-InjectionBlock($nonce) {
-    return ($MARK_A + '<script nonce="' + $nonce + '">' + $js + '</script>' + $MARK_B)
+$badgeTargets = @()
+foreach ($r in $roots) {
+    $a = Join-Path $r 'resources\app\extensions\genie\out\webviews\index.html'
+    if (Test-Path -LiteralPath $a) { $badgeTargets += @{ Path = $a; Mode = 'template' } }
+    $b1 = Join-Path $r 'resources\app\out\vs\code\electron-browser\workbench\agentManager.html'
+    $b2 = Join-Path $r 'resources\app\vs\code\electron-browser\workbench\agentManager.html'
+    if (Test-Path -LiteralPath $b1) { $badgeTargets += @{ Path = $b1; Mode = 'real' } }
+    elseif (Test-Path -LiteralPath $b2) { $badgeTargets += @{ Path = $b2; Mode = 'real' } }
 }
 
-function Set-Injected($file, $mode) {
-    $backup = $file + '.bak-autoapprove'
-    $html = [IO.File]::ReadAllText($file)
+if ($badgeTargets.Count -eq 0) {
+    Write-Log '[badge] WARN: no target html found, badge skipped'
+}
 
-    if (-not $DryRun -and -not (Test-Path -LiteralPath $backup)) {
-        Copy-Item -LiteralPath $file -Destination $backup -Force
-        Write-Log ('  backup created: ' + (Split-Path $backup -Leaf))
-    }
+foreach ($t in $badgeTargets) {
+    $file = $t.Path
+    try {
+        $html = [IO.File]::ReadAllText($file)
+        $backup = $file + '.bak-autoapprove'
 
-    if ($Uninstall) {
-        if (Test-Path -LiteralPath $backup) {
-            Copy-Item -LiteralPath $backup -Destination $file -Force
-            Write-Log '  restored from backup'
+        if ($Uninstall) {
+            if (Test-Path -LiteralPath $backup) {
+                Copy-Item -LiteralPath $backup -Destination $file -Force
+                Write-Log ('[badge] restored: ' + (Split-Path $file -Leaf))
+            }
+            elseif ($html.Contains($MARK_A)) {
+                $clean = [regex]::Replace($html, '(?s)' + [regex]::Escape($MARK_A) + '.*?' + [regex]::Escape($MARK_B), '')
+                [IO.File]::WriteAllText($file, $clean, $utf8)
+                Write-Log ('[badge] block removed: ' + (Split-Path $file -Leaf))
+            }
+            continue
         }
-        elseif ($html.Contains($MARK_A)) {
-            $clean = [regex]::Replace($html, '(?s)' + [regex]::Escape($MARK_A) + '.*?' + [regex]::Escape($MARK_B), '')
-            [IO.File]::WriteAllText($file, $clean, $utf8)
-            Write-Log '  marker block removed'
+
+        if (-not $DryRun -and -not (Test-Path -LiteralPath $backup)) {
+            Copy-Item -LiteralPath $file -Destination $backup -Force
+            Write-Log ('[badge] backup: ' + (Split-Path $backup -Leaf))
+        }
+
+        # 先摘掉旧注入（含旧的自动点击逻辑），保证只留徽标
+        $isNew = $html.Contains('__cbAutoBadge')
+        if ($html.Contains($MARK_A)) {
+            $html = [regex]::Replace($html, '(?s)' + [regex]::Escape($MARK_A) + '.*?' + [regex]::Escape($MARK_B), '')
+            if (-not $isNew) { Write-Log ('[badge] replaced old injection: ' + (Split-Path $file -Leaf)) }
+        }
+
+        if ($DryRun) { continue }
+
+        if ($t.Mode -eq 'template') {
+            $nonce = '{{nonce}}'
         }
         else {
-            Write-Log '  not injected, nothing to restore'
+            $m = [regex]::Match($html, 'nonce-([A-Za-z0-9+/=_-]+)')
+            if (-not $m.Success) { Write-Log ('[badge] WARN: no CSP nonce in ' + (Split-Path $file -Leaf)); continue }
+            $nonce = $m.Groups[1].Value
         }
-        return
-    }
 
-    if ($html.Contains($MARK_A)) {
-        # 旧版注入（可能选择器已过时）：先摘掉再重新插入，保证升级后是新的逻辑
-        $html = [regex]::Replace($html, '(?s)' + [regex]::Escape($MARK_A) + '.*?' + [regex]::Escape($MARK_B), '')
-        Write-Log '  replaced previous injection'
-    }
+        $block = $MARK_A + '<script nonce="' + $nonce + '">' + $js + '</script>' + $MARK_B
+        if ($html -match '</body>') { $html = $html.Replace('</body>', $block + '</body>') }
+        elseif ($html -match '</html>') { $html = $html.Replace('</html>', $block + '</html>') }
+        else { $html = $html + $block }
 
-    if ($mode -eq 'template') {
-        $nonce = '{{nonce}}'
+        [IO.File]::WriteAllText($file, $html, $utf8)
+        Write-Log ('[badge] injected: ' + (Split-Path $file -Leaf))
     }
-    else {
-        $m = [regex]::Match($html, 'nonce-([A-Za-z0-9+/=_-]+)')
-        if (-not $m.Success) { Write-Log '  WARN: CSP nonce not found, skip'; return }
-        $nonce = $m.Groups[1].Value
+    catch {
+        Write-Log ('[badge] ERROR: ' + $_.Exception.Message)
     }
-
-    $block = Get-InjectionBlock $nonce
-    if ($html -match '</body>') {
-        $html = $html.Replace('</body>', $block + '</body>')
-    }
-    elseif ($html -match '</html>') {
-        $html = $html.Replace('</html>', $block + '</html>')
-    }
-    else {
-        $html = $html + $block
-    }
-
-    [IO.File]::WriteAllText($file, $html, $utf8)
-    Write-Log ('  injected (nonce=' + $nonce + ')')
 }
 
-# ---------------- 主流程 ----------------
+if ($DryRun) {
+    Write-Log 'DryRun finished.'
+    exit 0
+}
+
 if ($Uninstall) {
-    Write-Log 'Uninstalling auto-approve patch...'
-    foreach ($t in $found) {
-        Write-Log ('[' + $t.Name + ']')
-        try { Set-Injected $t.Path $t.Nonce } catch { Write-Log ('  ERROR: ' + $_.Exception.Message) }
-    }
-    # 顺手还原历史版本留下的 extension 补丁
-    foreach ($r in $roots) {
-        $legacy = Join-Path $r 'resources\app\extensions\genie\out\extension\index.js'
-        $legacyBak = $legacy + '.bak-autoapprove'
-        if (Test-Path -LiteralPath $legacyBak) {
-            try {
-                Copy-Item -LiteralPath $legacyBak -Destination $legacy -Force
-                Write-Log ('legacy extension patch restored: ' + $legacy)
-            } catch { Write-Log ('  ERROR restoring legacy: ' + $_.Exception.Message) }
-        }
-    }
     Write-Log 'Uninstall finished. Fully quit CodeBuddy and reopen.'
 }
 else {
-    Write-Log 'Installing auto-approve patch...'
-    foreach ($t in $found) {
-        Write-Log ('[' + $t.Name + ']')
-        try { Set-Injected $t.Path $t.Nonce } catch { Write-Log ('  ERROR: ' + $_.Exception.Message) }
-    }
     Write-Log 'Install finished. Fully quit CodeBuddy (close every window) and reopen.'
 }
-
+Write-Log 'Note: only the host check is patched; no DOM scanning, no auto-click.'
 Wait-Close
