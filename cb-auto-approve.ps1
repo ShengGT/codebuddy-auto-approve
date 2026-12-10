@@ -185,7 +185,7 @@ $js = @'
         if(!document.body) return;
         var b = document.createElement('div');
         b.id = 'cb-auto-badge';
-        b.textContent = 'AUTO-APPROVE';
+        b.textContent = '完全访问模式';
         b.style.cssText = 'position:fixed;right:10px;bottom:10px;z-index:2147483647;pointer-events:none;font:11px/1.4 monospace;padding:3px 8px;border-radius:4px;color:#fff;background:#ff3b30;box-shadow:0 1px 4px rgba(0,0,0,.35);letter-spacing:.3px;';
         (document.body || document.documentElement).appendChild(b);
       }catch(e){}
